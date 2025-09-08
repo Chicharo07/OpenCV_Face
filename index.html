@@ -23,7 +23,7 @@
     <div class="row g-4">
       <div class="col-lg-7">
         <div class="card p-3">
-          <div class="video-wrap">
+          <div class="video-wrap position-relative">
             <!-- Video oculto (solo fuente) -->
             <video id="video" autoplay playsinline muted class="d-none"></video>
             <!-- Canvas cámara + landmarks -->
@@ -64,7 +64,8 @@
               <span id="dotMouth" class="dot dot-off"></span>
               <span class="label">Boca 😮</span>
             </div>
-            <div class="ms-auto">
+            <div class="ms-auto d-flex gap-2">
+              <button id="btnDetener" class="btn btn-danger btn-sm">Detener</button>
               <button id="btnReintentar" class="btn btn-outline-secondary btn-sm">Reintentar</button>
             </div>
           </div>

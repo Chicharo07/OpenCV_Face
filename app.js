@@ -1,344 +1,401 @@
-/* ===========================================
-   Face Mesh + Gestos con calibración previa
-   - Calibración robusta (2 s, mediana)
-   - Parpadeo (EAR adaptativo + tiempos)
-   - Cejas arriba (relativo al baseline + tiempos)
-   - Boca abierta (como la tenías, con suavizado)
-   - Recalibrar con tecla "C"
-   =========================================== */
+/* =========================================================
+   Detección robusta (blink / ceja ↑ / boca) con múltiples vías
+   - Blink: EAR dinámico + ventana deslizante + per-ojo
+   - Ceja: distancia ceja–iris (independiente del párpado)
+   - Boca: MAR (apertura/anchura)
+   - Calibración ~1.5s, suavizado, histeresis, refractario
+   - POST por evento (MockAPI) con TOTALES acumulados
+========================================================= */
 
-const video   = document.getElementById("video");
-const canvas  = document.getElementById("output");
-const ctx     = canvas.getContext("2d");
+const API_URL = "https://68b8998cb71540504328ab2f.mockapi.io/api/v1/gestos";
 
-const dotEyesUp   = document.getElementById("dotEyesUp");
-const dotBlink    = document.getElementById("dotBlink");
-const dotMouth    = document.getElementById("dotMouth");
-const cntEyesUp   = document.getElementById("cntEyesUp");
-const cntBlink    = document.getElementById("cntBlink");
-const cntMouth    = document.getElementById("cntMouthOpen");
-const statusCam   = document.getElementById("statusCam");
-const envInfo     = document.getElementById("envInfo");
+/* ---------- DOM ---------- */
+const videoEl   = document.getElementById("video");
+const canvasEl  = document.getElementById("output");
+const ctx       = canvasEl.getContext("2d");
+
+const dotEyesUp = document.getElementById("dotEyesUp");
+const dotBlink  = document.getElementById("dotBlink");
+const dotMouth  = document.getElementById("dotMouth");
+
+const cntEyesUp = document.getElementById("cntEyesUp");
+const cntBlink  = document.getElementById("cntBlink");
+const cntMouth  = document.getElementById("cntMouthOpen");
+
+const statusCam = document.getElementById("statusCam");
+const envInfo   = document.getElementById("envInfo");
+
+const btnRetry  = document.getElementById("btnReintentar");
+const btnStop   = document.getElementById("btnDetener");
 
 const errorOverlay = document.getElementById("errorOverlay");
 const errorHuman   = document.getElementById("errorHuman");
 const errorTech    = document.getElementById("errorTech");
-const btnReintentar = document.getElementById("btnReintentar");
 
-/* ============ Helpers UI ============ */
-function setDot(el, on) {
-  el.classList.toggle("dot-on",  !!on);
-  el.classList.toggle("dot-off", !on);
-}
+/* ---------- Parámetros ---------- */
+const CALIB_FRAMES = 45;          // ~1.5s
+const SMOOTH_ALPHA = 0.35;
+const BLINK_MIN_FR = 1;           // 1 frame para blinks muy rápidos
+const BROW_MIN_FR  = 2;
+const MOUTH_MIN_FR = 2;
+const SHOW_DEBUG   = false;       // ponlo en true para afinar
 
-/* ============ Estado y umbrales base ============ */
-let counters = { eyesUp: 0, blink: 0, mouth: 0 };
-let state = { eyesUpActive: false, blinkActiveL: false, blinkActiveR: false, mouthActive: false };
+const BROW_REFRACT_MS = 220;      // bloqueo ceja ↑ tras blink
 
-/* Boca abierta (conservamos tus umbrales fijos) */
-const THRESH = {
-  MOUTH_ON:  0.32,
-  MOUTH_OFF: 0.26,
+/* Parpadeo adaptativo y “multi-trigger” */
+const OPEN_EAR_EMA_ALPHA = 0.06;  // qué tan rápido se adapta el EAR abierto
+const MIN_ABS_BLINK_CLOSE = 0.15; // mínimos absolutos de seguridad
+const MIN_ABS_BLINK_OPEN  = 0.20;
+const REL_CLOSE_FACTOR    = 0.62; // cierre ≈ 62% del EAR abierto
+const REL_OPEN_FACTOR     = 0.85; // reapertura ≈ 85% del EAR abierto
+const FAST_DROP_DELTA     = 0.05; // caída rápida mínima por frame
+const WINDOW_SIZE         = 8;    // frames ventana deslizante
+const DROP_FROM_PEAK      = 0.08; // caída desde pico reciente
+
+let camera = null, mediaStream = null, running = false;
+let counts = { eyesUp: 0, blink: 0, mouth: 0 };
+
+/* Baselines y umbrales (tras calibrar) */
+let base = { ear: null, brow: null, mar: null };
+let thr  = {
+  blinkLow: null, blinkHigh: null,
+  browHigh: null, browLow: null,
+  mouthHigh: null, mouthLow: null
 };
 
-/* ===== Adaptativos y tiempos ===== */
-const CALIBRATION_MS = 2000;   // 2 s mirando normal
-const SMOOTH_ALPHA   = 0.5;
-const MIN_BLINK_MS   = 80;
-const REFRACT_BLINK  = 280;
-const MIN_EYESUP_MS  = 140;
-const REFRACT_EYESUP = 350;
-
-/* Factores relativos a baseline */
-const BLINK_DROP_ON_FACTOR  = 0.56; // EAR < base*0.56 -> cerrar
-const BLINK_OPEN_OFF_FACTOR = 0.84; // EAR > base*0.84 -> abrir
-const EYESUP_REL_ON  = 0.30;        // +30% sobre baseline -> ON
-const EYESUP_REL_OFF = 0.14;        // <= +14% -> OFF
-
-/* Tiempos y baseline */
-let lastBlinkEdgeTs = 0;
-let blinkDownTs = null;
-let lastEyesUpEventTs = 0;
-let eyesUpStartTs = null;
-
-let baseline = { earL: null, earR: null, eyesUpRatio: null };
-
-/* Calibración */
-let calibrating = true;
-let calStartTs = performance.now();
-const calBuf = { earL: [], earR: [], eyesUpRatio: [] };
-
-/* Suavizado exponencial */
-function smooth(prev, next, alpha = SMOOTH_ALPHA) {
-  if (prev == null) return next;
-  return prev * (1 - alpha) + next * alpha;
-}
-let smoothers = { earL: null, earR: null, mar: null, ratioEyesUp: null };
-
-/* ============ Geometría / utilidades ============ */
-function dist(a, b) {
-  const dx = a.x - b.x, dy = a.y - b.y;
-  return Math.hypot(dx, dy);
-}
-
-/* Landmarks relevantes (MediaPipe 468 pts) */
-const LM = {
-  L: { OUT: 33, IN: 133, TOP: 159, BOT: 145, BROW: [70, 63, 105] },
-  R: { OUT: 362, IN: 263, TOP: 386, BOT: 374, BROW: [300, 293, 334] },
-  MOUTH: { TOP: 13, BOT: 14, LEFT: 61, RIGHT: 291 },
+/* Estados y suavizado */
+let state = {
+  blinkClosed: false, blinkBelow: 0,
+  eyesUpActive: false, browAbove: 0, browBelow: 0,
+  mouthActive: false, mouthAbove: 0, mouthBelow: 0
 };
+let smooth = { ear: null, brow: null, mar: null };
 
-/* EAR (Eye Aspect Ratio simplificado) */
-function eyeEAR(landmarks, side) {
-  const t = landmarks[side.TOP];
-  const b = landmarks[side.BOT];
-  const inner = landmarks[side.IN];
-  const outer = landmarks[side.OUT];
-  const vert = dist(t, b);
-  const horiz = dist(inner, outer);
-  return vert / Math.max(horiz, 1e-6);
-}
+/* Variables extra para blink */
+let lastBlinkAt = 0;
+let openEarEMA = null;     // EAR “abierto” promedio móvil
+let prevEar = null;        // para delta por frame
+let earHist = [];          // ventana deslizante de EAR
+let peakEar = null;        // pico antes de la caída (para validar blink)
 
-/* MAR (Mouth Aspect Ratio) */
-function mouthMAR(landmarks) {
-  const top = landmarks[LM.MOUTH.TOP];
-  const bot = landmarks[LM.MOUTH.BOT];
-  const left = landmarks[LM.MOUTH.LEFT];
-  const right = landmarks[LM.MOUTH.RIGHT];
-  const vert = dist(top, bot);
-  const horiz = dist(left, right);
-  return vert / Math.max(horiz, 1e-6);
-}
+/* ---------------- Utils UI + API ---------------- */
+function setDot(el, on){ el.classList.toggle("dot-on",!!on); el.classList.toggle("dot-off",!on); }
+function setStatus(t){ statusCam.textContent = t; }
 
-/* Métrica “cejas arriba” (promedio en ambos ojos)
-   ratio = (eyeTopY - browY) / eyeHeight
-*/
-function eyesUpRatio(landmarks) {
-  function sideRatio(side, browIdxs) {
-    const eyeTop = landmarks[side.TOP];
-    const eyeBot = landmarks[side.BOT];
-    const browY = browIdxs.map(i => landmarks[i].y).reduce((a, b) => a + b, 0) / browIdxs.length;
-    const eyeTopY = eyeTop.y;
-    const eyeHeight = Math.abs(eyeBot.y - eyeTopY) + 1e-6;
-    const num = eyeTopY - browY; // mayor si la ceja sube (browY menor)
-    return num / eyeHeight;
+/* --- POST de TOTALES acumulados en cada evento --- */
+async function postTotals(label){
+  const payload = {
+    parpadeo: counts.blink,
+    cejas: counts.eyesUp,
+    boca: counts.mouth,
+    fecha_hora: new Date().toISOString()
+  };
+  try{
+    const r = await fetch(API_URL,{
+      method:"POST",
+      headers:{ "Content-Type":"application/json" },
+      body: JSON.stringify(payload)
+    });
+    if(!r.ok) throw new Error(`HTTP ${r.status}`);
+    const data = await r.json();
+    const msg = label ? `EL USUARIO ${label.toUpperCase()}` : "EVENTO";
+    envInfo.textContent = `${msg} → guardado: ${JSON.stringify(data)}`;
+    console.log(msg, data);
+  }catch(e){
+    envInfo.textContent = `Fallo al guardar: ${e.message}`;
+    console.error("POST fallo:", e);
   }
-  const rL = sideRatio(LM.L, LM.L.BROW);
-  const rR = sideRatio(LM.R, LM.R.BROW);
-  return (rL + rR) / 2;
 }
 
-/* Estadísticos robustos */
-function median(arr) {
-  if (!arr.length) return null;
-  const a = arr.slice().sort((x, y) => x - y);
-  const mid = Math.floor(a.length / 2);
-  return a.length % 2 ? a[mid] : (a[mid - 1] + a[mid]) / 2;
+/* Llamar después de INCREMENTAR el contador */
+async function fire(kind){
+  if(kind==="blink"){
+    counts.blink++;  cntBlink.textContent=counts.blink;
+    lastBlinkAt = performance.now();
+    await postTotals("parpadeo");   // <-- guarda totales
+  }
+  if(kind==="eyesUp"){
+    counts.eyesUp++; cntEyesUp.textContent=counts.eyesUp;
+    await postTotals("levantó la ceja"); // <-- guarda totales
+  }
+  if(kind==="mouth"){
+    counts.mouth++;  cntMouth.textContent=counts.mouth;
+    await postTotals("abrió la boca");   // <-- guarda totales
+  }
 }
 
-/* ======== MediaPipe (cámara SIN cambios) ======== */
-const faceMesh = new FaceMesh({
-  locateFile: (f) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4/${f}`
-});
-faceMesh.setOptions({
-  maxNumFaces: 1,
-  refineLandmarks: true,
-  minDetectionConfidence: 0.5,
-  minTrackingConfidence: 0.5,
-});
-faceMesh.onResults(onResults);
+/* Distancia en px entre landmarks normalizados [0..1] */
+function d(a,b){ return Math.hypot((a.x-b.x)*canvasEl.width,(a.y-b.y)*canvasEl.height); }
 
-/* Cámara (no modificar) */
-const camera = new Camera(video, {
-  onFrame: async () => { await faceMesh.send({ image: video }); },
-  width: 640,
-  height: 480
-});
+/* EAR por ojo con landmarks MediaPipe */
+function eyeEAR(lm, LorR){
+  if(LorR==="L"){
+    const h  = d(lm[33],lm[133]);              // ancho ojo izq
+    const v1 = d(lm[159],lm[145]);             // verticales
+    const v2 = d(lm[158],lm[153]);
+    return (v1+v2)/(2*(h||1));
+  }else{
+    const h  = d(lm[263],lm[362]);             // ancho ojo der
+    const v1 = d(lm[386],lm[374]);
+    const v2 = d(lm[387],lm[373]);
+    return (v1+v2)/(2*(h||1));
+  }
+}
 
-async function start() {
-  try {
-    statusCam.textContent = "🎥 Iniciando cámara…";
+/* Ceja–iris normalizado por ancho del ojo */
+function browRaiseNorm(lm){
+  const irisL = lm[468] || lm[159]; // fallback seguro
+  const irisR = lm[473] || lm[386];
+
+  const browLy = (lm[70].y + lm[63].y + lm[105].y) / 3;
+  const browRy = (lm[300].y + lm[293].y + lm[334].y) / 3;
+
+  const distL = Math.abs(browLy - irisL.y) * canvasEl.height;
+  const distR = Math.abs(browRy - irisR.y) * canvasEl.height;
+
+  const eyeWidthL = d(lm[33],  lm[133]);
+  const eyeWidthR = d(lm[263], lm[362]);
+
+  const nL = distL / (eyeWidthL || 1);
+  const nR = distR / (eyeWidthR || 1);
+  return (nL + nR) / 2;
+}
+
+/* MAR (apertura/anchura de boca) */
+function mouthMAR(lm){
+  const open  = d(lm[13], lm[14]);            // vertical (labio interno)
+  const width = d(lm[78], lm[308]);           // comisuras
+  return open / (width || 1);
+}
+
+/* ---------------- Cámara start/stop ---------------- */
+async function startCamera(){
+  try{
+    setStatus("🎥 Inicializando…");
     errorOverlay.classList.add("d-none");
-    await camera.start();
-    statusCam.textContent = "⚙️ Calibrando… mira normal 2s";
-    envInfo.textContent = `${navigator.userAgent}`;
-    beginCalibration(); // << arranca calibración previa
-  } catch (err) {
-    statusCam.textContent = "❌ Error cámara";
+
+    mediaStream = await navigator.mediaDevices.getUserMedia({ video:{ facingMode:"user" }, audio:false });
+    videoEl.srcObject = mediaStream;
+    await videoEl.play();
+
+    canvasEl.width  = videoEl.videoWidth;
+    canvasEl.height = videoEl.videoHeight;
+
+    const faceMesh = new FaceMesh({
+      locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${f}`
+    });
+    faceMesh.setOptions({
+      maxNumFaces: 1,
+      refineLandmarks: true, // iris 468/473
+      minDetectionConfidence: 0.5,
+      minTrackingConfidence: 0.5
+    });
+    faceMesh.onResults(onResults);
+
+    camera = new Camera(videoEl,{
+      onFrame: async()=>{ await faceMesh.send({ image: videoEl }); },
+      width: canvasEl.width, height: canvasEl.height
+    });
+    camera.start();
+    running = true;
+    setStatus("🧭 Calibrando (mira al frente, ojos abiertos y boca cerrada) …");
+  }catch(err){
+    console.error(err);
+    setStatus("⛔ Error");
+    errorHuman.textContent = "Permite la cámara y cierra apps que la usen.";
+    errorTech.textContent = String(err?.stack||err);
     errorOverlay.classList.remove("d-none");
-    errorHuman.textContent = "No se pudo acceder a la cámara.";
-    errorTech.textContent = (err && (err.stack || err.message)) || String(err);
   }
 }
-start();
-btnReintentar.addEventListener("click", start);
 
-/* Recalibrar con tecla C */
-window.addEventListener("keydown", (e) => {
-  if (e.key.toLowerCase() === "c") beginCalibration();
+function stopCamera(){
+  try{ if(camera && camera.stop) camera.stop(); }catch{};
+  if(mediaStream){ mediaStream.getTracks().forEach(t=>t.stop()); }
+  running = false;
+  setStatus("⏹ Detenida");
+}
+
+/* Botones */
+btnRetry.addEventListener("click", ()=>{
+  if(running) stopCamera();
+
+  // Reset
+  setDot(dotEyesUp,false); setDot(dotBlink,false); setDot(dotMouth,false);
+  counts = { eyesUp:0, blink:0, mouth:0 };
+  cntEyesUp.textContent = "0"; cntBlink.textContent = "0"; cntMouth.textContent = "0";
+
+  base = { ear:null, brow:null, mar:null };
+  thr  = { blinkLow:null, blinkHigh:null, browHigh:null, browLow:null, mouthHigh:null, mouthLow:null };
+  state= { blinkClosed:false, blinkBelow:0, eyesUpActive:false, browAbove:0, browBelow:0, mouthActive:false, mouthAbove:0, mouthBelow:0 };
+  smooth= { ear:null, brow:null, mar:null };
+
+  lastBlinkAt = 0; openEarEMA = null; prevEar = null; earHist = []; peakEar = null;
+
+  startCamera();
 });
+btnStop.addEventListener("click", stopCamera);
 
-/* ======== Calibración ======== */
-function resetCountersAndState() {
-  counters = { eyesUp: 0, blink: 0, mouth: 0 };
-  cntBlink.textContent = "0";
-  cntEyesUp.textContent = "0";
-  cntMouth.textContent = "0";
-  state = { eyesUpActive: false, blinkActiveL: false, blinkActiveR: false, mouthActive: false };
+/* ---------------- Calibración ---------------- */
+let calibCount = 0, acc = { ear:0, brow:0, mar:0 };
+
+function finalizeCalibration(){
+  base.ear  = Math.max(0.18, acc.ear  / calibCount); // clip seguridad
+  base.brow = acc.brow / calibCount;
+  base.mar  = acc.mar  / calibCount;
+
+  // Umbrales iniciales (se ajustan con EMA dinámico)
+  thr.blinkLow  = Math.max(MIN_ABS_BLINK_CLOSE, base.ear * REL_CLOSE_FACTOR);
+  thr.blinkHigh = Math.max(MIN_ABS_BLINK_OPEN,  base.ear * REL_OPEN_FACTOR);
+
+  thr.browHigh  = base.brow * 1.12;
+  thr.browLow   = base.brow * 1.05;
+
+  thr.mouthHigh = base.mar * 1.70;
+  thr.mouthLow  = base.mar * 1.35;
+
+  openEarEMA = base.ear; // arrancamos EMA en baseline
+  peakEar = base.ear;
+  setStatus("▶️ Capturando");
 }
 
-function beginCalibration() {
-  calibrating = true;
-  calStartTs = performance.now();
-  calBuf.earL = []; calBuf.earR = []; calBuf.eyesUpRatio = [];
-  baseline = { earL: null, earR: null, eyesUpRatio: null };
-  resetCountersAndState();
-  statusCam.textContent = "⚙️ Calibrando… mira normal 2s";
-}
-
-/* ============ Lógica por frame ============ */
-function onResults(res) {
-  try {
-    const { image, multiFaceLandmarks } = res;
-
-    // Ajustar canvas al frame entrante
-    canvas.width  = image.width;
-    canvas.height = image.height;
-
-    // Dibujar frame base
-    ctx.save();
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
-
-    if (!multiFaceLandmarks || !multiFaceLandmarks.length) {
-      setDot(dotEyesUp, false);
-      setDot(dotBlink,  false);
-      setDot(dotMouth,  false);
-      drawCalibrationOverlay(); // por si está calibrando
-      ctx.restore();
-      return;
-    }
-
-    const lm = multiFaceLandmarks[0];
-
-    // ----- Métricas (suavizadas) -----
-    let earL = eyeEAR(lm, LM.L);
-    let earR = eyeEAR(lm, LM.R);
-    earL = smoothers.earL = smooth(smoothers.earL, earL);
-    earR = smoothers.earR = smooth(smoothers.earR, earR);
-
-    let mar = mouthMAR(lm);
-    mar = smoothers.mar = smooth(smoothers.mar, mar, 0.4);
-
-    let rEyesUp = eyesUpRatio(lm);
-    rEyesUp = smoothers.ratioEyesUp = smooth(smoothers.ratioEyesUp, rEyesUp, 0.4);
-
-    // ----- Fase de calibración -----
-    if (calibrating) {
-      const elapsed = performance.now() - calStartTs;
-      // Guardar muestras (filtra parpadeo fuerte para baseline EAR)
-      const earAvg = (earL + earR) / 2;
-      calBuf.earL.push(earL);
-      calBuf.earR.push(earR);
-      calBuf.eyesUpRatio.push(rEyesUp);
-
-      statusCam.textContent = `⚙️ Calibrando… ${Math.max(0, (CALIBRATION_MS - elapsed) / 1000).toFixed(1)}s`;
-      drawCalibrationOverlay();
-      if (elapsed >= CALIBRATION_MS) {
-        // Medianas para baseline robusto
-        baseline.earL = median(calBuf.earL) || earL;
-        baseline.earR = median(calBuf.earR) || earR;
-        baseline.eyesUpRatio = median(calBuf.eyesUpRatio) || rEyesUp;
-        calibrating = false;
-        statusCam.textContent = "✅ Listo (C para recalibrar)";
-      }
-      ctx.restore();
-      return; // no contar durante calibración
-    }
-
-    // ====== PARPADEO (baseline + tiempos) ======
-    const earAvg      = (earL + earR) / 2;
-    const earBaseAvg  = (baseline.earL + baseline.earR) / 2;
-    const blinkOn     = earAvg < (earBaseAvg * BLINK_DROP_ON_FACTOR);
-    const blinkOff    = earAvg > (earBaseAvg * BLINK_OPEN_OFF_FACTOR);
-
-    const wasBlinking = state.blinkActiveL && state.blinkActiveR;
-    const blinkingNow = blinkOn ? true : (blinkOff ? false : wasBlinking);
-
-    const now = performance.now();
-    if (!wasBlinking && blinkingNow) {
-      blinkDownTs = now; // inicio cierre
-    }
-    if (wasBlinking && !blinkingNow) {
-      const dur = blinkDownTs ? (now - blinkDownTs) : 0;
-      if (dur >= MIN_BLINK_MS && (now - lastBlinkEdgeTs) >= REFRACT_BLINK) {
-        counters.blink++;
-        cntBlink.textContent = counters.blink;
-        lastBlinkEdgeTs = now;
-      }
-      blinkDownTs = null;
-    }
-    state.blinkActiveL = blinkingNow;
-    state.blinkActiveR = blinkingNow;
-    setDot(dotBlink, blinkingNow);
-
-    // ====== BOCA (igual que tenías) ======
-    const mouthNow = mar > THRESH.MOUTH_ON ? true
-                     : mar < THRESH.MOUTH_OFF ? false
-                     : state.mouthActive;
-    if (!state.mouthActive && mouthNow) {
-      counters.mouth++;
-      cntMouth.textContent = counters.mouth;
-    }
-    state.mouthActive = mouthNow;
-    setDot(dotMouth, mouthNow);
-
-    // ====== CEJAS ARRIBA (relativo al baseline + tiempos) ======
-    const relEyesUp = (rEyesUp - baseline.eyesUpRatio) / Math.max(baseline.eyesUpRatio, 1e-6);
-    const eyesUpOn  = relEyesUp >= EYESUP_REL_ON;
-    const eyesUpOff = relEyesUp <= EYESUP_REL_OFF;
-
-    const wasEyesUp = state.eyesUpActive;
-    const eyesUpNow = eyesUpOn ? true : (eyesUpOff ? false : wasEyesUp);
-
-    if (!wasEyesUp && eyesUpNow) {
-      eyesUpStartTs = now;
-    }
-    if (wasEyesUp && !eyesUpNow) {
-      const dur = eyesUpStartTs ? (now - eyesUpStartTs) : 0;
-      if (dur >= MIN_EYESUP_MS && (now - lastEyesUpEventTs) >= REFRACT_EYESUP) {
-        counters.eyesUp++;
-        cntEyesUp.textContent = counters.eyesUp;
-        lastEyesUpEventTs = now;
-      }
-      eyesUpStartTs = null;
-    }
-    state.eyesUpActive = eyesUpNow;
-    setDot(dotEyesUp, eyesUpNow);
-
-    // ----- Landmarks opcionales (seguro) -----
-    try {
-      if (typeof drawConnectors === "function") {
-        drawConnectors(ctx, lm, FaceMesh.FACE_CONNECTIONS, { color: '#00FF00', lineWidth: 0.5 });
-      }
-    } catch (e) { console.warn("Dibujo landmarks falló:", e); }
-
-    ctx.restore();
-  } catch (err) {
-    console.error("onResults error:", err);
-  }
-}
-
-/* Overlay de calibración sobre el canvas */
-function drawCalibrationOverlay() {
-  if (!calibrating) return;
+/* ---------------- Pipeline de resultados ---------------- */
+function onResults(results){
   ctx.save();
-  ctx.fillStyle = "rgba(0,0,0,0.35)";
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.fillStyle = "#fff";
-  ctx.font = "16px system-ui, -apple-system, Segoe UI, Roboto";
-  ctx.textAlign = "center";
-  ctx.fillText("Calibración: mira al frente con expresión neutra", canvas.width/2, canvas.height/2 - 10);
-  ctx.fillText("No levantes cejas ni parpadees a propósito", canvas.width/2, canvas.height/2 + 12);
+  ctx.clearRect(0,0,canvasEl.width,canvasEl.height);
+  ctx.drawImage(results.image,0,0,canvasEl.width,canvasEl.height);
+
+  const lm = results.multiFaceLandmarks?.[0];
+  if(!lm){
+    setDot(dotEyesUp,false); setDot(dotBlink,false); setDot(dotMouth,false);
+    ctx.restore(); return;
+  }
+
+  // Métricas instantáneas
+  const earL = eyeEAR(lm,"L");
+  const earR = eyeEAR(lm,"R");
+  const ear  = (earL + earR)/2;
+  const brow = browRaiseNorm(lm);
+  const mar  = mouthMAR(lm);
+
+  // Calibración
+  if(base.ear===null){
+    acc.ear  += ear;
+    acc.brow += brow;
+    acc.mar  += mar;
+    calibCount++;
+    if(calibCount >= CALIB_FRAMES) finalizeCalibration();
+    prevEar = ear; // preparar delta
+    ctx.restore(); return;
+  }
+
+  // Suavizado
+  smooth.ear  = smooth.ear  == null ? ear  : SMOOTH_ALPHA*ear  + (1-SMOOTH_ALPHA)*smooth.ear;
+  smooth.brow = smooth.brow == null ? brow : SMOOTH_ALPHA*brow + (1-SMOOTH_ALPHA)*smooth.brow;
+  smooth.mar  = smooth.mar  == null ? mar  : SMOOTH_ALPHA*mar  + (1-SMOOTH_ALPHA)*smooth.mar;
+
+  // ======= Parpadeo: umbral dinámico + ventana + per-ojo =======
+  const eyesClearlyOpen = smooth.ear > thr.blinkHigh;
+  if(eyesClearlyOpen){
+    openEarEMA = (1-OPEN_EAR_EMA_ALPHA)*openEarEMA + OPEN_EAR_EMA_ALPHA*smooth.ear;
+    peakEar = Math.max(peakEar, smooth.ear);
+  }
+
+  const dynClose = Math.max(MIN_ABS_BLINK_CLOSE, openEarEMA * REL_CLOSE_FACTOR);
+  const dynOpen  = Math.max(MIN_ABS_BLINK_OPEN,  openEarEMA * REL_OPEN_FACTOR);
+  const dynClose2 = dynClose * 1.02;
+
+  earHist.push(smooth.ear);
+  if(earHist.length > WINDOW_SIZE) earHist.shift();
+  const minEarWin = Math.min(...earHist);
+
+  const earDropFrame = (prevEar!=null) ? (prevEar - smooth.ear) : 0;
+  prevEar = smooth.ear;
+  const dropFromPeak = (peakEar!=null) ? (peakEar - smooth.ear) : 0;
+  if(eyesClearlyOpen) {
+    peakEar = Math.max(peakEar, smooth.ear);
+  } else if (smooth.ear > dynOpen) {
+    peakEar = smooth.ear;
+  }
+
+  const closeInstant = (smooth.ear < dynClose) || (earDropFrame > FAST_DROP_DELTA);
+  const closeByWindow = (minEarWin < dynClose2) && (dropFromPeak > DROP_FROM_PEAK);
+
+  const dynCloseEye = Math.max(MIN_ABS_BLINK_CLOSE, openEarEMA * REL_CLOSE_FACTOR);
+  const closeLeft  = (earL < dynCloseEye);
+  const closeRight = (earR < dynCloseEye);
+  const closePerEye = closeLeft || closeRight;
+
+  if(closeInstant || closeByWindow || closePerEye){
+    state.blinkBelow++;
+    if(!state.blinkClosed && state.blinkBelow >= BLINK_MIN_FR){
+      state.blinkClosed = true;
+      setDot(dotBlink,true);
+    }
+  }else{
+    if(state.blinkClosed && smooth.ear > dynOpen){
+      // ← cuenta y ENVÍA TOTALES
+      fire("blink");
+    }
+    state.blinkClosed = false;
+    state.blinkBelow = 0;
+    setDot(dotBlink,false);
+  }
+
+  // ======= Cejas ↑ (compuerta + refractario) =======
+  const notInBlinkRefractory = (performance.now() - lastBlinkAt) > BROW_REFRACT_MS;
+  if (eyesClearlyOpen && notInBlinkRefractory && smooth.brow > thr.browHigh) {
+    state.browAbove++;
+    if (!state.eyesUpActive && state.browAbove >= BROW_MIN_FR) {
+      state.eyesUpActive = true;
+      setDot(dotEyesUp, true);
+      fire("eyesUp"); // ← ENVÍA TOTALES
+    }
+  } else if (smooth.brow < thr.browLow || !eyesClearlyOpen) {
+    state.browBelow++;
+    if (state.browBelow >= BROW_MIN_FR) {
+      state.eyesUpActive = false;
+      state.browAbove = 0;
+      setDot(dotEyesUp, false);
+    }
+  } else {
+    state.browBelow = 0;
+  }
+
+  // ======= Boca abierta (MAR) =======
+  if(smooth.mar > thr.mouthHigh){
+    state.mouthAbove++;
+    if(!state.mouthActive && state.mouthAbove >= MOUTH_MIN_FR){
+      state.mouthActive = true;
+      setDot(dotMouth,true);
+      fire("mouth"); // ← ENVÍA TOTALES
+    }
+  }else if(smooth.mar < thr.mouthLow){
+    state.mouthBelow++;
+    if(state.mouthBelow >= MOUTH_MIN_FR){
+      state.mouthActive = false;
+      state.mouthAbove = 0;
+      setDot(dotMouth,false);
+    }
+  }else{
+    state.mouthBelow = 0;
+  }
+
+  // ======= Debug opcional =======
+  if(SHOW_DEBUG){
+    ctx.fillStyle="rgba(0,0,0,.55)"; ctx.fillRect(8,8,360,110);
+    ctx.fillStyle="#fff"; ctx.font="12px monospace";
+    ctx.fillText(`EAR: ${smooth.ear.toFixed(3)}  dynC:${dynClose.toFixed(3)}  dynO:${dynOpen.toFixed(3)}`,14,26);
+    ctx.fillText(`minWin:${minEarWin.toFixed(3)}  dropFrm:${earDropFrame.toFixed(3)}  dropPk:${dropFromPeak.toFixed(3)}`,14,44);
+    ctx.fillText(`BROW:${smooth.brow.toFixed(3)}  H:${thr.browHigh.toFixed(3)}  open:${(smooth.ear>thr.blinkHigh)?"Y":"N"}`,14,62);
+    ctx.fillText(`MAR: ${smooth.mar.toFixed(3)}  H:${thr.mouthHigh.toFixed(3)}`,14,80);
+    ctx.fillText(`C: ${counts.blink}/${counts.eyesUp}/${counts.mouth} (parp/ceja/boca)`,14,98);
+  }
+
   ctx.restore();
 }
+
+/* ---------------- Inicio ---------------- */
+window.addEventListener("load", ()=>{
+  envInfo.textContent = `POST a ${API_URL}`;
+  startCamera();
+});
